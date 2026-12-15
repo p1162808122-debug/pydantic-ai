@@ -600,6 +600,19 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         self._sessions[session_id] = state
         for update in stored.updates:
             await self._conn.session_update(session_id=session_id, update=update)
+        # `usage_update` is live-only, so the replay above cannot restore the client's context
+        # gauge. Send the reading the restored history and the session model already give,
+        # best-effort like the turn-end update.
+        usage_update = self._context_usage_update(
+            state.history, self._resolve_run_model(state.model) or self._agent.model
+        )
+        if usage_update is not None:
+            try:
+                await self._conn.session_update(session_id=session_id, update=usage_update)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
         return schema.LoadSessionResponse(config_options=self._model_config_options(state.model))
 
     async def _persist(self, state: SessionState[AgentDepsT]) -> None:
@@ -892,6 +905,19 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
 
         return schema.PromptResponse(stop_reason=stop_reason, usage=_to_acp_usage(usage))
 
+    def _context_usage_update(
+        self, history: list[ModelMessage], model: Model | str | None
+    ) -> schema.UsageUpdate | None:
+        """The `usage_update` for a committed history and serving model, or `None` without a model."""
+        if model is None:
+            return None
+        window = resolve_context_window(model)
+        return schema.UsageUpdate(
+            session_update='usage_update',
+            used=estimate_context_tokens(history),
+            size=window if window is not None else DEFAULT_CONTEXT_WINDOW,
+        )
+
     async def _send_usage_update(
         self,
         turn: _TurnState,
@@ -904,14 +930,9 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         Best-effort: the turn is already committed, so a client error does not fail it, and a cancel
         landing here, as during the save, turns `stop_reason` into `cancelled`.
         """
-        if run_model is None:
+        update = self._context_usage_update(history, run_model)
+        if update is None:
             return stop_reason
-        window = resolve_context_window(run_model)
-        update = schema.UsageUpdate(
-            session_update='usage_update',
-            used=estimate_context_tokens(history),
-            size=window if window is not None else DEFAULT_CONTEXT_WINDOW,
-        )
         try:
             await turn.conn.session_update(session_id=turn.session_id, update=update)
         except asyncio.CancelledError:

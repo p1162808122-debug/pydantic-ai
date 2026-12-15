@@ -13,6 +13,7 @@ from pydantic import TypeAdapter
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models.test import TestModel
+from pydantic_ai_harness.compaction import estimate_context_tokens
 from pydantic_ai_harness.experimental.acp import InMemorySessionStore, PydanticAIACPAgent, StoredSession
 from tests.harness.experimental.acp._acp_clients import RecordingClient
 
@@ -85,7 +86,7 @@ async def test_load_session_restores_history_and_replays_transcript() -> None:
     await adapter.initialize(protocol_version=1)
     session = await adapter.new_session(cwd='/ws')
     await adapter.prompt(prompt=[acp.text_block('hi')], session_id=session.session_id)
-    # `usage_update` is live-only, so the live client saw it but `session/load` does not replay it.
+    # `usage_update` is live-only, so the live client saw it but it is not part of the transcript.
     shown = [update for update in first.updates if not isinstance(update, schema.UsageUpdate)]
 
     # Reopen the session on a fresh connection, as an editor would after a restart.
@@ -95,11 +96,115 @@ async def test_load_session_restores_history_and_replays_transcript() -> None:
 
     # The whole conversation is replayed to the new client: the user's turn (which the live
     # client rendered itself, so it was never sent as an update) followed by what was shown.
-    assert reopened.updates == [acp.update_user_message_text('hi'), *shown]
+    assert [update for update in reopened.updates if not isinstance(update, schema.UsageUpdate)] == [
+        acp.update_user_message_text('hi'),
+        *shown,
+    ]
+    # ...and the restored history's context size is sent, so the client's gauge survives the reopen.
+    [usage_update] = [update for update in reopened.updates if isinstance(update, schema.UsageUpdate)]
+    assert usage_update.used > 0
     # ...and the model history is restored so the next turn continues the conversation.
     stored = await store.load(session.session_id)
     assert stored is not None
     assert adapter._sessions[session.session_id].history == stored.messages  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_load_session_sends_usage_update_for_restored_history() -> None:
+    store = InMemorySessionStore()
+    adapter = PydanticAIACPAgent(
+        Agent(TestModel(custom_output_text='hello', profile={'context_window': 123_456})), session_store=store
+    )
+    adapter.on_connect(RecordingClient())
+    await adapter.initialize(protocol_version=1)
+    session = await adapter.new_session(cwd='/ws')
+    await adapter.prompt(prompt=[acp.text_block('hi')], session_id=session.session_id)
+    stored = await store.load(session.session_id)
+    assert stored is not None
+
+    reopened = RecordingClient()
+    adapter.on_connect(reopened)
+    await adapter.load_session(cwd='/ws', session_id=session.session_id)
+
+    [update] = [item for item in reopened.updates if isinstance(item, schema.UsageUpdate)]
+    assert (update.used, update.size) == (estimate_context_tokens(stored.messages), 123_456)
+
+
+async def test_load_session_usage_update_uses_the_selected_model_window() -> None:
+    store = InMemorySessionStore()
+    selected = TestModel(custom_output_text='selected', profile={'context_window': 222_222})
+    adapter = PydanticAIACPAgent(
+        Agent(TestModel(custom_output_text='default', profile={'context_window': 111_111})),
+        session_store=store,
+        models=['test:selected'],
+        model_resolver=lambda _model_id: selected,
+    )
+    adapter.on_connect(RecordingClient())
+    await adapter.initialize(protocol_version=1)
+    session = await adapter.new_session(cwd='/ws')
+    await adapter.prompt(prompt=[acp.text_block('hi')], session_id=session.session_id)
+
+    reopened = RecordingClient()
+    adapter.on_connect(reopened)
+    await adapter.load_session(cwd='/ws', session_id=session.session_id)
+
+    [update] = [item for item in reopened.updates if isinstance(item, schema.UsageUpdate)]
+    assert update.size == 222_222
+
+
+async def test_load_session_usage_update_errors_do_not_fail_the_load() -> None:
+    class FailingUsageClient(RecordingClient):
+        async def session_update(self, session_id: str, update: object, **kwargs: object) -> None:
+            if isinstance(update, schema.UsageUpdate):
+                raise RuntimeError('usage update failed')
+            await super().session_update(session_id, update, **kwargs)
+
+    store = InMemorySessionStore()
+    adapter = _adapter(store)
+    adapter.on_connect(RecordingClient())
+    await adapter.initialize(protocol_version=1)
+    session = await adapter.new_session(cwd='/ws')
+    await adapter.prompt(prompt=[acp.text_block('hi')], session_id=session.session_id)
+
+    reopened = FailingUsageClient()
+    adapter.on_connect(reopened)
+    response = await adapter.load_session(cwd='/ws', session_id=session.session_id)
+
+    assert response is not None
+    stored = await store.load(session.session_id)
+    assert stored is not None
+    assert adapter._sessions[session.session_id].history == stored.messages  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_load_session_usage_update_cancel_propagates() -> None:
+    class CancellingUsageClient(RecordingClient):
+        async def session_update(self, session_id: str, update: object, **kwargs: object) -> None:
+            if isinstance(update, schema.UsageUpdate):
+                raise asyncio.CancelledError
+            await super().session_update(session_id, update, **kwargs)
+
+    store = InMemorySessionStore()
+    adapter = _adapter(store)
+    adapter.on_connect(RecordingClient())
+    await adapter.initialize(protocol_version=1)
+    session = await adapter.new_session(cwd='/ws')
+    await adapter.prompt(prompt=[acp.text_block('hi')], session_id=session.session_id)
+
+    adapter.on_connect(CancellingUsageClient())
+    with pytest.raises(asyncio.CancelledError):
+        await adapter.load_session(cwd='/ws', session_id=session.session_id)
+
+
+async def test_load_session_without_a_model_skips_the_usage_update() -> None:
+    store = InMemorySessionStore()
+    adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(Agent(), session_store=store)
+    reopened = RecordingClient()
+    adapter.on_connect(reopened)
+    await adapter.initialize(protocol_version=1)
+    session = await adapter.new_session(cwd='/ws')
+
+    await adapter.load_session(cwd='/ws', session_id=session.session_id)
+
+    assert not [update for update in reopened.updates if isinstance(update, schema.UsageUpdate)]
 
 
 async def test_load_over_an_active_session_cancels_the_in_flight_turn() -> None:
